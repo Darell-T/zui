@@ -321,8 +321,16 @@ impl WindowsPlatform {
             .name("VSyncProvider".to_owned())
             .spawn(move || {
                 let vsync_provider = VSyncProvider::new();
+                let mut test_loss_at = crate::test_hooks::lose_device_after()
+                    .map(|after| std::time::Instant::now() + after);
                 loop {
                     vsync_provider.wait_for_vsync();
+                    if test_loss_at.is_some_and(|at| std::time::Instant::now() >= at) {
+                        // A test asked for a device loss: take the path an invalidated device takes.
+                        test_loss_at = None;
+                        crate::test_hooks::arm_failures();
+                        invalidate_devices.store(true, Ordering::Release);
+                    }
                     if check_device_lost(&directx_device.device)
                         || invalidate_devices.fetch_and(false, Ordering::Acquire)
                     {
@@ -333,7 +341,12 @@ impl WindowsPlatform {
                             &all_windows,
                             &text_system,
                         ) {
-                            panic!("Device lost: {err}");
+                            if all_windows.strong_count() == 0 {
+                                // The platform let go of the GPU while the devices were coming back.
+                                break;
+                            }
+                            // It has tried for `RECOVERY_LIMIT`, and the devices did not come back.
+                            panic!("Device lost: {err:#}");
                         }
                     }
                     let Some(all_windows) = all_windows.upgrade() else {
@@ -1096,10 +1109,16 @@ impl WindowsPlatformInner {
     fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
         let directx_devices = lparam.0 as *const DirectXDevices;
         let directx_devices = unsafe { &*directx_devices };
-        self.state.directx_devices.borrow_mut().take();
-        *self.state.directx_devices.borrow_mut() = Some(directx_devices.clone());
+        // The message can arrive while this thread holds the devices, and then the recovery tries again.
+        let Ok(mut current) = self.state.directx_devices.try_borrow_mut() else {
+            log::error!(
+                "The platform's DirectX devices were in use when the device loss recovery came"
+            );
+            return Some(DEVICE_LOST_FAILED);
+        };
+        *current = Some(directx_devices.clone());
 
-        Some(0)
+        Some(DEVICE_LOST_HANDLED)
     }
 }
 
@@ -1363,39 +1382,32 @@ fn handle_gpu_device_lost(
     all_windows: &std::sync::Weak<RwLock<SmallVec<[SafeHwnd; 4]>>>,
     text_system: &std::sync::Weak<DirectWriteTextSystem>,
 ) -> Result<()> {
+    let detected = std::time::Instant::now();
     // Here we wait a bit to ensure the system has time to recover from the device lost state.
     // If we don't wait, the final drawing result will be blank.
     std::thread::sleep(std::time::Duration::from_millis(350));
 
-    *directx_devices = try_to_recover_from_device_lost(|| {
-        DirectXDevices::new().context("Failed to recreate new DirectX devices after device lost")
-    })?;
-    log::info!("DirectX devices successfully recreated.");
+    // Each attempt creates the devices and rebuilds everything on them, so that the platform and every window end up on
+    // the same devices. The attempts run here, on the vsync thread, because the windows' threads must keep running
+    // between them: a window that is waiting for a rebuild still has to take input and be resized.
+    *directx_devices = recover_from_device_lost(
+        || all_windows.strong_count() == 0,
+        || {
+            let devices = DirectXDevices::new()
+                .context("Failed to recreate new DirectX devices after device lost")?;
+            log::info!("DirectX devices successfully recreated.");
+            rebuild_on_devices(
+                &devices,
+                platform_window,
+                validation_number,
+                all_windows,
+                text_system,
+            )?;
+            Ok(devices)
+        },
+    )?;
 
-    let lparam = LPARAM(directx_devices as *const _ as _);
-    unsafe {
-        SendMessageW(
-            platform_window,
-            WM_GPUI_GPU_DEVICE_LOST,
-            Some(WPARAM(validation_number)),
-            Some(lparam),
-        );
-    }
-
-    if let Some(text_system) = text_system.upgrade() {
-        text_system.handle_gpu_lost(&directx_devices)?;
-    }
     if let Some(all_windows) = all_windows.upgrade() {
-        for window in all_windows.read().iter() {
-            unsafe {
-                SendMessageW(
-                    window.as_raw(),
-                    WM_GPUI_GPU_DEVICE_LOST,
-                    Some(WPARAM(validation_number)),
-                    Some(lparam),
-                );
-            }
-        }
         std::thread::sleep(std::time::Duration::from_millis(200));
         for window in all_windows.read().iter() {
             unsafe {
@@ -1406,6 +1418,51 @@ fn handle_gpu_device_lost(
                     None,
                 );
             }
+        }
+    }
+    log::warn!(
+        "device loss recovered: {:.1?} after it was detected",
+        detected.elapsed()
+    );
+    Ok(())
+}
+
+/// Gives the platform, the text system and every window's renderer the new `devices`. Fails if any of them could not
+/// take them.
+fn rebuild_on_devices(
+    devices: &DirectXDevices,
+    platform_window: HWND,
+    validation_number: usize,
+    all_windows: &std::sync::Weak<RwLock<SmallVec<[SafeHwnd; 4]>>>,
+    text_system: &std::sync::Weak<DirectWriteTextSystem>,
+) -> Result<()> {
+    let wparam = WPARAM(validation_number);
+    let lparam = LPARAM(devices as *const _ as _);
+    // SAFETY: `SendMessageW` returns once the window has handled the message, so `devices`, which `lparam` points to,
+    // outlives the handlers' use of it.
+    let send = |window: HWND| unsafe {
+        SendMessageW(window, WM_GPUI_GPU_DEVICE_LOST, Some(wparam), Some(lparam)).0
+            == DEVICE_LOST_FAILED
+    };
+
+    if send(platform_window) {
+        return Err(anyhow!("the platform could not take the new devices"));
+    }
+    if let Some(text_system) = text_system.upgrade() {
+        text_system.handle_gpu_lost(devices)?;
+    }
+    if let Some(all_windows) = all_windows.upgrade() {
+        let (mut windows, mut failed) = (0, 0);
+        for window in all_windows.read().iter() {
+            windows += 1;
+            if send(window.as_raw()) {
+                failed += 1;
+            }
+        }
+        if failed > 0 {
+            return Err(anyhow!(
+                "{failed} of {windows} windows could not rebuild their renderer"
+            ));
         }
     }
     Ok(())

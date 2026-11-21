@@ -27,6 +27,10 @@ pub(crate) const WM_GPUI_DOCK_MENU_ACTION: u32 = WM_USER + 4;
 pub(crate) const WM_GPUI_FORCE_UPDATE_WINDOW: u32 = WM_USER + 5;
 pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
 pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
+/// What a window and the platform answer to `WM_GPUI_GPU_DEVICE_LOST`: whether they took the new devices. A window
+/// that cannot, because its renderer would not rebuild, answers `DEVICE_LOST_FAILED`, and the recovery tries again.
+pub(crate) const DEVICE_LOST_HANDLED: isize = 0;
+pub(crate) const DEVICE_LOST_FAILED: isize = 1;
 pub(crate) const WM_GPUI_KEYDOWN: u32 = WM_USER + 8;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
@@ -1205,20 +1209,25 @@ impl WindowsWindowInner {
     fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
         let devices = lparam.0 as *const DirectXDevices;
         let devices = unsafe { &*devices };
-        if let Err(err) = self
-            .state
-            .renderer
-            .borrow_mut()
-            .handle_device_lost(&devices)
-        {
-            panic!("Device lost: {err}");
+        // The message comes from the vsync thread and can arrive while this thread is in the middle of a draw or a
+        // resize, which hold the renderer, and the renderer cannot be rebuilt under them. That is a failed attempt like
+        // any other, and the recovery tries again.
+        let rebuilt = match self.state.renderer.try_borrow_mut() {
+            Ok(mut renderer) => renderer.handle_device_lost(devices),
+            Err(_) => Err(anyhow::anyhow!("the renderer was in use")),
+        };
+        if let Err(error) = rebuilt {
+            log::error!(
+                "The window's renderer could not be rebuilt after the device loss: {error:#}"
+            );
+            return Some(DEVICE_LOST_FAILED);
         }
         // Make sure the first `draw_window` after recovery (whether it comes
         // from the forced WM_GPUI_FORCE_UPDATE_WINDOW or a stray WM_PAINT in
         // between) is treated as a forced render so it both clears
         // `skip_draws` and bypasses the view cache.
         self.state.force_render_after_recovery.set(true);
-        Some(0)
+        Some(DEVICE_LOST_HANDLED)
     }
 
     fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {

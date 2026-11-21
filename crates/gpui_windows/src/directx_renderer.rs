@@ -49,6 +49,9 @@ pub(crate) struct DirectXRenderer {
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
+    /// Whether the window is drawn without DirectComposition. Decided when the renderer is made and kept, so that a
+    /// rebuild that fails half way does not mistake its missing `direct_composition` for a choice.
+    direct_composition_disabled: bool,
     /// Deferred GPUI content above native children, once enabled.
     overlay: Option<OverlayPlane>,
     /// Set once [`Self::enable_overlay`] succeeds. Device-lost recovery
@@ -68,6 +71,9 @@ pub(crate) struct DirectXRenderer {
     ///
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
     /// meaning we lost all the allocated gpu textures and scene resources.
+    ///
+    /// It also stays set from the moment a rebuild starts until one succeeds. A rebuild that fails leaves the renderer
+    /// without its resources, and frames keep coming while the recovery tries again.
     skip_draws: bool,
 }
 
@@ -260,6 +266,7 @@ impl DirectXRenderer {
             globals,
             pipelines,
             direct_composition,
+            direct_composition_disabled: disable_direct_composition,
             overlay: None,
             overlay_requested: false,
             overlay_generation: 0,
@@ -321,15 +328,11 @@ impl DirectXRenderer {
         result.ok().context("Presenting swap chain failed")
     }
 
+    /// Rebuilds the renderer on `directx_devices`, once. When it fails the renderer is left without its resources, skips
+    /// the frames it is asked to draw, and waits for the recovery to try again.
     pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
-        try_to_recover_from_device_lost(|| {
-            self.handle_device_lost_impl(directx_devices)
-                .context("DirectXRenderer handling device lost")
-        })
-    }
-
-    fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
-        let disable_direct_composition = self.direct_composition.is_none();
+        let disable_direct_composition = self.direct_composition_disabled;
+        self.skip_draws = true;
 
         unsafe {
             #[cfg(debug_assertions)]
@@ -355,6 +358,8 @@ impl DirectXRenderer {
             self.devices.take();
         }
 
+        // After the renderer has let go of its resources, which is where a real failure leaves it.
+        crate::test_hooks::fail_renderer_rebuild()?;
         let devices = DirectXRendererDevices::new(directx_devices, disable_direct_composition)
             .context("Recreating DirectX devices")?;
         let resources = DirectXResources::new(
@@ -611,6 +616,11 @@ impl DirectXRenderer {
         }
         self.width = width;
         self.height = height;
+
+        // A renderer that is waiting for its rebuild takes the new size from `self` when it is rebuilt.
+        if self.devices.is_none() || self.resources.is_none() {
+            return Ok(());
+        }
 
         // Clear the render target before resizing
         let devices = self.devices.as_ref().context("devices missing")?;
@@ -1011,7 +1021,8 @@ impl DirectXRenderer {
     }
 
     pub(crate) fn mark_drawable(&mut self) {
-        self.skip_draws = false;
+        // A renderer whose rebuild failed has nothing to draw with.
+        self.skip_draws = self.resources.is_none();
     }
 }
 

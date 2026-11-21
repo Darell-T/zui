@@ -1259,10 +1259,9 @@ impl DirectWriteState {
     }
 
     fn handle_gpu_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
-        try_to_recover_from_device_lost(|| {
-            GPUState::new(directx_devices).context("Recreating GPU state for DirectWrite")
-        })
-        .map(|gpu_state| self.gpu_state = gpu_state)
+        self.gpu_state =
+            GPUState::new(directx_devices).context("Recreating GPU state for DirectWrite")?;
+        Ok(())
     }
 }
 
