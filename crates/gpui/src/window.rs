@@ -21,6 +21,7 @@ use crate::{
     transparent_black,
 };
 
+use crate::scene::PaintOperation;
 use anyhow::{Context as _, Result, anyhow};
 use collections::{FxHashMap, FxHashSet};
 #[cfg(target_os = "macos")]
@@ -909,6 +910,32 @@ pub(crate) struct Frame {
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_hitboxes: FxHashMap<HitboxId, crate::InspectorElementId>,
     pub(crate) tab_stops: TabStopMap,
+    /// What each element that fades out when removed painted this frame, so it can fade if it is gone from the next.
+    pub(crate) fade_outs: FxHashMap<GlobalElementId, FadeOut>,
+}
+
+/// Where an element that fades out when removed painted in the scene, and how long its fade lasts.
+#[derive(Clone)]
+pub(crate) struct FadeOut {
+    scene: Range<usize>,
+    duration: Duration,
+}
+
+/// An element removed from the window that is still fading out: its last paint, drawn again more faintly each frame.
+pub(crate) struct Leaving {
+    id: GlobalElementId,
+    operations: Vec<PaintOperation>,
+    duration: Duration,
+    since: Instant,
+}
+
+impl Leaving {
+    /// How much of it still shows at `now`, from 1 as it leaves down to 0, easing out.
+    fn opacity(&self, now: Instant) -> f32 {
+        let gone = now.duration_since(self.since).as_secs_f32() / self.duration.as_secs_f32();
+        let left = 1. - gone.clamp(0., 1.);
+        left * left
+    }
 }
 
 #[derive(Clone, Default)]
@@ -962,6 +989,7 @@ impl Frame {
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector_hitboxes: FxHashMap::default(),
             tab_stops: TabStopMap::default(),
+            fade_outs: FxHashMap::default(),
         }
     }
 
@@ -981,6 +1009,7 @@ impl Frame {
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
         self.tab_stops.clear();
+        self.fade_outs.clear();
         self.focus = None;
 
         #[cfg(any(test, feature = "test-support"))]
@@ -1095,6 +1124,7 @@ pub struct Window {
     pub(crate) image_cache_stack: Vec<AnyImageCache>,
     pub(crate) rendered_frame: Frame,
     pub(crate) next_frame: Frame,
+    leaving: Vec<Leaving>,
     next_hitbox_id: HitboxId,
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
@@ -1824,6 +1854,7 @@ impl Window {
             requested_autoscroll: None,
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
+            leaving: Vec::new(),
             next_frame_callbacks,
             display_frame_requested,
             next_hitbox_id: HitboxId(0),
@@ -3087,6 +3118,7 @@ impl Window {
         } else if let Some(mut tooltip_element) = tooltip_element {
             tooltip_element.paint(self, cx);
         }
+        self.paint_leaving(cx.background_executor().now());
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         self.paint_inspector_hitbox(cx);
@@ -3421,6 +3453,64 @@ impl Window {
             range.start.scene_index..range.end.scene_index,
             &self.rendered_frame.scene,
         );
+        let shift = self.next_frame.scene.len() as isize - range.end.scene_index as isize;
+        let reused = range.start.scene_index..range.end.scene_index;
+        for (id, fade_out) in &self.rendered_frame.fade_outs {
+            if reused.start <= fade_out.scene.start && fade_out.scene.end <= reused.end {
+                let moved = |index: usize| (index as isize + shift) as usize;
+                self.next_frame.fade_outs.insert(
+                    id.clone(),
+                    FadeOut {
+                        scene: moved(fade_out.scene.start)..moved(fade_out.scene.end),
+                        duration: fade_out.duration,
+                    },
+                );
+            }
+        }
+    }
+
+    /// Paints `f`, and if the element `id` is gone from a later frame, paints what it last painted again, fading out
+    /// over `duration`. The fading copy takes no input, so clicks reach what is under it.
+    pub fn paint_fading_out_when_removed<R>(
+        &mut self,
+        id: &GlobalElementId,
+        duration: Duration,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let start = self.next_frame.scene.len();
+        let painted = f(self);
+        let scene = start..self.next_frame.scene.len();
+        self.next_frame
+            .fade_outs
+            .insert(id.clone(), FadeOut { scene, duration });
+        painted
+    }
+
+    /// Starts the fade of every element painted last frame that is gone from this one, and paints each one still
+    /// fading over everything else.
+    fn paint_leaving(&mut self, now: Instant) {
+        let next = &self.next_frame.fade_outs;
+        self.leaving
+            .retain(|leaving| !next.contains_key(&leaving.id));
+        for (id, fade_out) in &self.rendered_frame.fade_outs {
+            if !next.contains_key(id) && !fade_out.duration.is_zero() {
+                self.leaving.push(Leaving {
+                    id: id.clone(),
+                    operations: self.rendered_frame.scene.operations(fade_out.scene.clone()),
+                    duration: fade_out.duration,
+                    since: now,
+                });
+            }
+        }
+        self.leaving.retain(|leaving| leaving.opacity(now) > 0.);
+        for leaving in &self.leaving {
+            self.next_frame
+                .scene
+                .replay_faded(&leaving.operations, leaving.opacity(now));
+        }
+        if !self.leaving.is_empty() {
+            self.on_next_frame(|window, _| window.refresh());
+        }
     }
 
     /// Push a text style onto the stack, and call a function with that style active.
@@ -4902,7 +4992,10 @@ impl Window {
             frame_index,
         }
         .into();
-        match self.sprite_atlas.insert_blank(&key, data.size(frame_index))? {
+        match self
+            .sprite_atlas
+            .insert_blank(&key, data.size(frame_index))?
+        {
             Some(created) => Ok(created),
             // Upload the blank pixels instead.
             None => {
@@ -7281,7 +7374,10 @@ mod tests {
                 for _ in 0..8 {
                     platform.simulate_display_tick();
                 }
-                assert!(ticks.get() < 8, "it slows down again once display frames stop");
+                assert!(
+                    ticks.get() < 8,
+                    "it slows down again once display frames stop"
+                );
             } else {
                 assert!(ticks.get() < 8, "an inactive window slows its animations");
             }

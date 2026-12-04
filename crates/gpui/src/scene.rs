@@ -165,6 +165,29 @@ impl Scene {
             .push(PaintOperation::Primitive(primitive));
     }
 
+    /// A copy of what was painted in `range`, to paint again after the element that painted it is gone.
+    pub(crate) fn operations(&self, range: Range<usize>) -> Vec<PaintOperation> {
+        self.paint_operations[range]
+            .iter()
+            .map(PaintOperation::cloned)
+            .collect()
+    }
+
+    /// Paints `operations` again with every color's alpha scaled by `opacity`. Backdrop blurs are left out, since a
+    /// blur cannot be made partly transparent.
+    pub(crate) fn replay_faded(&mut self, operations: &[PaintOperation], opacity: f32) {
+        for operation in operations {
+            match operation {
+                PaintOperation::Primitive(primitive) => {
+                    self.insert_primitive(primitive.faded(opacity))
+                }
+                PaintOperation::BackdropBlur(_) => {}
+                PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
+                PaintOperation::EndLayer => self.pop_layer(),
+            }
+        }
+    }
+
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
         for operation in &prev_scene.paint_operations[range] {
             match operation {
@@ -248,6 +271,17 @@ pub(crate) enum PaintOperation {
     EndLayer,
 }
 
+impl PaintOperation {
+    fn cloned(&self) -> Self {
+        match self {
+            Self::Primitive(primitive) => Self::Primitive(primitive.clone()),
+            Self::BackdropBlur(blur) => Self::BackdropBlur(*blur),
+            Self::StartLayer(bounds) => Self::StartLayer(*bounds),
+            Self::EndLayer => Self::EndLayer,
+        }
+    }
+}
+
 #[derive(Clone)]
 #[expect(missing_docs)]
 pub enum Primitive {
@@ -263,6 +297,25 @@ pub enum Primitive {
 
 #[expect(missing_docs)]
 impl Primitive {
+    /// The primitive with every color's alpha scaled by `opacity`.
+    pub(crate) fn faded(&self, opacity: f32) -> Self {
+        let mut primitive = self.clone();
+        match &mut primitive {
+            Primitive::Shadow(shadow) => shadow.color.a *= opacity,
+            Primitive::Quad(quad) => {
+                quad.background = quad.background.faded(opacity);
+                quad.border_color.a *= opacity;
+            }
+            Primitive::Path(path) => path.color = path.color.faded(opacity),
+            Primitive::Underline(underline) => underline.color.a *= opacity,
+            Primitive::MonochromeSprite(sprite) => sprite.color.a *= opacity,
+            Primitive::SubpixelSprite(sprite) => sprite.color.a *= opacity,
+            Primitive::PolychromeSprite(sprite) => sprite.opacity *= opacity,
+            Primitive::Surface(_) => {}
+        }
+        primitive
+    }
+
     pub fn bounds(&self) -> &Bounds<ScaledPixels> {
         match self {
             Primitive::Shadow(shadow) => &shadow.bounds,

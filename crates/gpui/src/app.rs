@@ -750,6 +750,7 @@ pub struct App {
     pub(crate) mode: GpuiMode,
     pub(crate) cursor_hide_mode: CursorHideMode,
     pub(crate) reduce_motion: bool,
+    pub(crate) hover_fade: Duration,
     /// Whether the app was created by [`Application::new_inaccessible`]. No
     /// accesskit APIs will be called when this flag is set.
     pub(crate) accessibility_force_disabled: bool,
@@ -843,6 +844,7 @@ impl App {
                 quitting: false,
                 cursor_hide_mode: CursorHideMode::default(),
                 reduce_motion: false,
+                hover_fade: Duration::ZERO,
                 accessibility_force_disabled: false,
 
                 #[cfg(any(test, feature = "test-support", debug_assertions))]
@@ -1018,6 +1020,21 @@ impl App {
             self.reduce_motion = reduce_motion;
             self.refresh_windows();
         }
+    }
+
+    /// How long hover colors take to blend in and out on elements with an id. Zero, the default, switches them at
+    /// once, and so does reduced motion.
+    pub fn hover_fade(&self) -> Duration {
+        if self.reduce_motion {
+            Duration::ZERO
+        } else {
+            self.hover_fade
+        }
+    }
+
+    /// Sets how long hover colors take to blend in and out. See [`App::hover_fade`].
+    pub fn set_hover_fade(&mut self, duration: Duration) {
+        self.hover_fade = duration;
     }
 
     /// Schedules all windows in the application to be redrawn. This can be called

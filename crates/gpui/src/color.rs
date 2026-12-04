@@ -786,6 +786,17 @@ pub struct Background {
     pad: u32,
 }
 
+impl Background {
+    /// The background with every color's alpha scaled by `opacity`.
+    pub(crate) fn faded(mut self, opacity: f32) -> Self {
+        self.solid.a *= opacity;
+        for stop in &mut self.colors {
+            stop.color.a *= opacity;
+        }
+        self
+    }
+}
+
 impl std::fmt::Debug for Background {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self.tag {

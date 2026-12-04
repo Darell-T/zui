@@ -44,6 +44,7 @@ use std::{
 };
 
 use super::ImageCacheProvider;
+use super::hover_fade::{self, HoverFade, Lit};
 
 /// Pointer travel (px) that promotes a mouse-down into a drag. Zed's
 /// original 2px is crossed by ordinary jitter mid-click — a physical
@@ -3164,10 +3165,45 @@ impl Interactivity {
     }
 
     /// Called from internal methods that have already called with_element_state.
+    /// Blends `rest` toward the hover look by how far the element has eased into it, and keeps frames coming until the
+    /// blend settles.
+    fn ease_hover(
+        &self,
+        rest: Style,
+        style: Style,
+        lit: Lit,
+        element_state: &mut InteractiveElementState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Style {
+        let duration = cx.hover_fade();
+        let now = cx.background_executor().now();
+        let fade = element_state
+            .hover_fade
+            .get_or_insert_with(|| HoverFade::new(lit, now));
+        fade.aim(lit, now, duration);
+        if fade.settled(now, duration) {
+            return style;
+        }
+        window.request_animation_frame();
+        let mut hovered = rest.clone();
+        if fade.lit().group
+            && let Some(group_hover) = self.group_hover_style.as_ref()
+        {
+            hovered.refine(&group_hover.style);
+        }
+        if fade.lit().element
+            && let Some(hover_style) = self.hover_style.as_ref()
+        {
+            hovered.refine(hover_style);
+        }
+        hover_fade::blend(&rest, &hovered, fade.amount(now, duration))
+    }
+
     fn compute_style_internal(
         &self,
         hitbox: Option<&Hitbox>,
-        element_state: Option<&mut InteractiveElementState>,
+        mut element_state: Option<&mut InteractiveElementState>,
         window: &mut Window,
         cx: &mut App,
     ) -> Style {
@@ -3195,6 +3231,10 @@ impl Interactivity {
             }
         }
 
+        let rest = (!cx.hover_fade().is_zero()
+            && (self.hover_style.is_some() || self.group_hover_style.is_some()))
+        .then(|| style.clone());
+        let mut lit = Lit::default();
         if !cx.has_active_drag() {
             if let Some(group_hover) = self.group_hover_style.as_ref() {
                 let is_group_hovered =
@@ -3212,6 +3252,7 @@ impl Interactivity {
 
                 if is_group_hovered {
                     style.refine(&group_hover.style);
+                    lit.group = true;
                 }
             }
 
@@ -3230,8 +3271,15 @@ impl Interactivity {
 
                 if is_hovered {
                     style.refine(hover_style);
+                    lit.element = true;
                 }
             }
+        }
+
+        if let Some(rest) = rest
+            && let Some(element_state) = element_state.as_deref_mut()
+        {
+            style = self.ease_hover(rest, style, lit, element_state, window, cx);
         }
 
         if let Some(hitbox) = hitbox {
@@ -3366,6 +3414,7 @@ pub struct InteractiveElementState {
     pub(crate) focus_handle: Option<FocusHandle>,
     pub(crate) clicked_state: Option<Rc<RefCell<ElementClickedState>>>,
     pub(crate) hover_state: Option<Rc<RefCell<ElementHoverState>>>,
+    pub(crate) hover_fade: Option<HoverFade>,
     pub(crate) hover_listener_state: Option<Rc<RefCell<bool>>>,
     pub(crate) pending_mouse_down: Option<Rc<RefCell<Option<MouseDownEvent>>>>,
     /// Set to the window's [`focus_generation`](crate::Window::focus_generation)
