@@ -2069,6 +2069,17 @@ impl Interactivity {
                     }
                 }
 
+                if !self.focusable
+                    && !self.click_listeners.is_empty()
+                    && let Some(ring) = cx.focus_ring()
+                {
+                    self.focusable = true;
+                    self.tab_stop = true;
+                    self.tab_index.get_or_insert(0);
+                    self.focus_visible_style
+                        .get_or_insert_with(|| Box::new(ring.clone()));
+                }
+
                 // Ensure we store a focus handle in our element state if we're focusable.
                 // If there's an explicit focus handle we're tracking, use that. Otherwise
                 // create a new handle and store it in the element state, which lives for as
@@ -4964,5 +4975,121 @@ mod tests {
             .unwrap();
 
         assert_eq!(focused, Some(item_b.id));
+    }
+}
+
+#[cfg(test)]
+mod focus_ring_tests {
+    use std::{cell::RefCell, rc::Rc};
+
+    use crate::{
+        Context, InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke,
+        ParentElement as _, Render, Rgba, StatefulInteractiveElement as _, StyleRefinement,
+        Styled as _, TestAppContext, VisualTestContext, Window, blue, div, px, red,
+    };
+
+    struct Buttons {
+        clicks: Rc<RefCell<Vec<&'static str>>>,
+    }
+
+    impl Render for Buttons {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let button = |id: &'static str| {
+                let clicks = self.clicks.clone();
+                div()
+                    .id(id)
+                    .size(px(40.))
+                    .bg(blue())
+                    .on_click(move |_, _, _| clicks.borrow_mut().push(id))
+            };
+            div()
+                .size_full()
+                .child(div().id("label").size(px(40.)).bg(blue()))
+                .child(button("first"))
+                .child(button("second"))
+        }
+    }
+
+    fn buttons(
+        cx: &mut TestAppContext,
+        ring: Option<StyleRefinement>,
+    ) -> (&mut VisualTestContext, Rc<RefCell<Vec<&'static str>>>) {
+        if let Some(ring) = ring {
+            cx.update(|cx| cx.set_focus_ring(ring));
+        }
+        let clicks = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view({
+            let clicks = clicks.clone();
+            move |_, _| Buttons { clicks }
+        });
+        draw(cx);
+        (cx, clicks)
+    }
+
+    fn draw(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.draw(cx).clear());
+    }
+
+    fn tab(cx: &mut VisualTestContext) {
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        draw(cx);
+    }
+
+    /// Presses and lets go of `key`, as a click by keyboard needs both.
+    fn press(cx: &mut VisualTestContext, key: &str) {
+        let keystroke = Keystroke::parse(key).expect("a real key");
+        cx.simulate_event(KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(KeyUpEvent { keystroke });
+        draw(cx);
+    }
+
+    fn red_quads(cx: &mut VisualTestContext) -> usize {
+        cx.update(|window, _| {
+            window
+                .rendered_frame
+                .scene
+                .quads
+                .iter()
+                .filter_map(|quad| quad.background.as_solid())
+                .filter(|color| Rgba::from(*color).r > 0.9)
+                .count()
+        })
+    }
+
+    #[test]
+    fn tab_reaches_each_clickable_in_order_and_enter_clicks_it() {
+        let mut cx = TestAppContext::single();
+        let (cx, clicks) = buttons(&mut cx, Some(StyleRefinement::default().bg(red())));
+        tab(cx);
+        press(cx, "enter");
+        tab(cx);
+        press(cx, "space");
+        tab(cx);
+        press(cx, "enter");
+        assert_eq!(*clicks.borrow(), ["first", "second", "first"]);
+    }
+
+    #[test]
+    fn the_keyboard_focused_clickable_wears_the_ring() {
+        let mut cx = TestAppContext::single();
+        let (cx, _) = buttons(&mut cx, Some(StyleRefinement::default().bg(red())));
+        assert_eq!(red_quads(cx), 0);
+        press(cx, "a");
+        tab(cx);
+        assert_eq!(red_quads(cx), 1);
+    }
+
+    #[test]
+    fn without_a_focus_ring_clickables_are_not_tab_stops() {
+        let mut cx = TestAppContext::single();
+        let (cx, clicks) = buttons(&mut cx, None);
+        tab(cx);
+        press(cx, "enter");
+        assert!(clicks.borrow().is_empty());
     }
 }

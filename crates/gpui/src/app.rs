@@ -42,6 +42,7 @@ pub use visual_test_context::*;
 
 #[cfg(any(feature = "inspector", debug_assertions))]
 use crate::InspectorElementRegistry;
+use crate::StyleRefinement;
 use crate::{
     Action, ActionBuildError, ActionRegistry, Any, AnyView, AnyWindowHandle, AppContext, Arena,
     ArenaBox, Asset, AssetSource, BackgroundExecutor, Bounds, ClipboardItem, CursorStyle,
@@ -751,6 +752,7 @@ pub struct App {
     pub(crate) cursor_hide_mode: CursorHideMode,
     pub(crate) reduce_motion: bool,
     pub(crate) hover_fade: Duration,
+    pub(crate) focus_ring: Option<StyleRefinement>,
     /// Whether the app was created by [`Application::new_inaccessible`]. No
     /// accesskit APIs will be called when this flag is set.
     pub(crate) accessibility_force_disabled: bool,
@@ -845,6 +847,7 @@ impl App {
                 cursor_hide_mode: CursorHideMode::default(),
                 reduce_motion: false,
                 hover_fade: Duration::ZERO,
+                focus_ring: None,
                 accessibility_force_disabled: false,
 
                 #[cfg(any(test, feature = "test-support", debug_assertions))]
@@ -1035,6 +1038,19 @@ impl App {
     /// Sets how long hover colors take to blend in and out. See [`App::hover_fade`].
     pub fn set_hover_fade(&mut self, duration: Duration) {
         self.hover_fade = duration;
+    }
+
+    /// The look every clickable element with an id takes when the keyboard focuses it, if the app gave one with
+    /// [`App::set_focus_ring`].
+    pub fn focus_ring(&self) -> Option<&StyleRefinement> {
+        self.focus_ring.as_ref()
+    }
+
+    /// Makes every clickable element with an id reachable with Tab, in the order elements are painted, and gives each
+    /// one without its own [`focus_visible`](crate::InteractiveElement::focus_visible) style the `ring` look while the
+    /// keyboard has it focused. Enter or Space then clicks it.
+    pub fn set_focus_ring(&mut self, ring: StyleRefinement) {
+        self.focus_ring = Some(ring);
     }
 
     /// Schedules all windows in the application to be redrawn. This can be called
