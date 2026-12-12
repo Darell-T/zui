@@ -190,14 +190,17 @@ impl WindowsWindowInner {
         let new_size = size(DevicePixels(width), DevicePixels(height));
 
         let scale_factor = self.state.scale_factor.get();
-        let mut should_resize_renderer = false;
-        if let Some(restore_from_minimized) = self.state.restore_from_minimized.take() {
+        let restore_from_minimized = self.state.restore_from_minimized.take();
+        // A restore usually returns to the size the window had before it was minimized, so the
+        // swap chain can be kept. Restoring straight to maximized changes the size, and then the
+        // renderer must resize or it keeps drawing at the old size.
+        let should_resize_renderer = restore_from_minimized.is_none()
+            || new_size.to_pixels(scale_factor) != self.state.logical_size.get();
+        if let Some(restore_from_minimized) = restore_from_minimized {
             self.state
                 .callbacks
                 .request_frame
                 .set(Some(restore_from_minimized));
-        } else {
-            should_resize_renderer = true;
         }
 
         self.handle_size_change(new_size, scale_factor, should_resize_renderer);
